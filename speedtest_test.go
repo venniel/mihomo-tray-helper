@@ -31,7 +31,7 @@ func proxiesFixture() map[string]any {
 			"type": "Selector",
 			"all": []string{
 				"DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE",
-				"香港自动", "嵌套组", "香港节点 01",
+				"香港自动", "嵌套组", "香港节点 01", "日本节点 01",
 			},
 		},
 		"香港自动":        map[string]any{"type": "Selector", "all": []string{"香港节点 01", "香港节点 02"}},
@@ -41,7 +41,6 @@ func proxiesFixture() map[string]any {
 		"嵌套组":         map[string]any{"type": "Relay", "all": []string{"香港节点 02"}},
 		"香港节点 01":     map[string]any{"type": "Socks5"},
 		"香港节点 02":     map[string]any{"type": "Trojan"},
-		"日本节点 01":     map[string]any{"type": "VLESS"},
 		"DIRECT":      map[string]any{"type": "Direct"},
 		"REJECT":      map[string]any{"type": "Reject"},
 		"REJECT-DROP": map[string]any{"type": "RejectDrop"},
@@ -51,12 +50,28 @@ func proxiesFixture() map[string]any {
 	}
 }
 
-func writeProxies(t *testing.T, w http.ResponseWriter, proxies map[string]any) {
+func providersFixture() map[string]any {
+	return map[string]any{
+		"机场": map[string]any{
+			"proxies": []map[string]any{{"name": "日本节点 01", "type": "VLESS"}},
+		},
+		"default": map[string]any{
+			"proxies": []map[string]any{{"name": "DIRECT"}, {"name": "REJECT"}},
+		},
+	}
+}
+
+func writeJSON(t *testing.T, w http.ResponseWriter, value any) {
 	t.Helper()
 	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(map[string]any{"proxies": proxies}); err != nil {
-		t.Errorf("encode proxies: %v", err)
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		t.Errorf("encode response: %v", err)
 	}
+}
+
+func writeProxies(t *testing.T, w http.ResponseWriter, proxies map[string]any) {
+	t.Helper()
+	writeJSON(t, w, map[string]any{"proxies": proxies})
 }
 
 func assertSecret(t *testing.T, r *http.Request) bool {
@@ -79,23 +94,34 @@ func waitIdle(t *testing.T, tester *delayTester) {
 	}
 }
 
-func TestQueryDelayNodes(t *testing.T) {
+func TestQueryDelayCandidates(t *testing.T) {
 	client := newTestAPIClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/proxies" || !assertSecret(t, r) {
+		if !assertSecret(t, r) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		writeProxies(t, w, proxiesFixture())
+		switch r.URL.Path {
+		case "/proxies":
+			writeProxies(t, w, proxiesFixture())
+		case "/providers/proxies":
+			writeJSON(t, w, map[string]any{"providers": providersFixture()})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
 	})
 
-	nodes, err := queryDelayNodes(context.Background(), client)
+	candidates, err := queryDelayCandidates(context.Background(), client)
 	if err != nil {
-		t.Fatalf("queryDelayNodes: %v", err)
+		t.Fatalf("queryDelayCandidates: %v", err)
 	}
 
-	want := []string{"日本节点 01", "香港节点 01", "香港节点 02"}
-	if !reflect.DeepEqual(nodes, want) {
-		t.Errorf("nodes = %v, want %v", nodes, want)
+	want := []delayCandidate{
+		{Name: "日本节点 01", Provider: "机场"},
+		{Name: "香港节点 01"},
+		{Name: "香港节点 02"},
+	}
+	if !reflect.DeepEqual(candidates, want) {
+		t.Errorf("candidates = %v, want %v", candidates, want)
 	}
 }
 
@@ -105,21 +131,32 @@ func TestDelayTestRoundSharesResults(t *testing.T) {
 	var maxActive, active int32
 
 	client := newTestAPIClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/proxies" {
+		switch r.URL.Path {
+		case "/proxies":
 			writeProxies(t, w, proxiesFixture())
+			return
+		case "/providers/proxies":
+			writeJSON(t, w, map[string]any{"providers": providersFixture()})
 			return
 		}
 		if !assertSecret(t, r) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-
-		name := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/proxies/"), "/delay")
 		if got := r.URL.Query().Get("url"); got != delayTestURL {
 			t.Errorf("delay url = %q", got)
 		}
 		if got := r.URL.Query().Get("timeout"); got != "5000" {
 			t.Errorf("timeout = %q", got)
+		}
+
+		var name, provider string
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/healthcheck"):
+			trimmed := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/providers/proxies/"), "/healthcheck")
+			provider, name, _ = strings.Cut(trimmed, "/")
+		case strings.HasSuffix(r.URL.Path, "/delay"):
+			name = strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/proxies/"), "/delay")
 		}
 
 		mu.Lock()
@@ -140,6 +177,9 @@ func TestDelayTestRoundSharesResults(t *testing.T) {
 		case "香港节点 02":
 			w.WriteHeader(http.StatusGatewayTimeout)
 		case "日本节点 01":
+			if provider != "机场" {
+				t.Errorf("provider = %q, want 机场", provider)
+			}
 			w.WriteHeader(http.StatusServiceUnavailable)
 		default:
 			_, _ = w.Write([]byte(`{"delay":125}`))
@@ -186,6 +226,27 @@ func TestDelayTestAPIFailureKeepsOldResults(t *testing.T) {
 	}
 }
 
+func TestDelayTestProviderFailureKeepsOldResults(t *testing.T) {
+	cache := newDelayCache()
+	oldRound := cache.beginRound([]string{"旧节点"})
+	cache.setResult(oldRound, "旧节点", 88, delaySuccess)
+
+	client := newTestAPIClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/proxies" {
+			writeProxies(t, w, proxiesFixture())
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+
+	tester := newDelayTester(cache, &logger{})
+	tester.run(context.Background(), client)
+
+	if got := cache.labelSuffix("旧节点"); got != " (88 ms)" {
+		t.Errorf("old result lost after provider failure: %q", got)
+	}
+}
+
 func TestDelayTestSingleRound(t *testing.T) {
 	release := make(chan struct{})
 
@@ -193,6 +254,10 @@ func TestDelayTestSingleRound(t *testing.T) {
 		if r.URL.Path == "/proxies" {
 			<-release
 			writeProxies(t, w, proxiesFixture())
+			return
+		}
+		if r.URL.Path == "/providers/proxies" {
+			writeJSON(t, w, map[string]any{"providers": providersFixture()})
 			return
 		}
 		_, _ = w.Write([]byte(`{"delay":10}`))
@@ -212,11 +277,14 @@ func TestDelayTestSingleRound(t *testing.T) {
 
 func TestDelayTestCancelStopsWrites(t *testing.T) {
 	client := newTestAPIClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/proxies" {
+		switch r.URL.Path {
+		case "/proxies":
 			writeProxies(t, w, proxiesFixture())
-			return
+		case "/providers/proxies":
+			writeJSON(t, w, map[string]any{"providers": providersFixture()})
+		default:
+			<-r.Context().Done()
 		}
-		<-r.Context().Done()
 	})
 
 	cache := newDelayCache()
@@ -266,7 +334,8 @@ func TestDelayCacheRemovedNodesDisappear(t *testing.T) {
 
 func TestProbeDelayEscapesName(t *testing.T) {
 	const name = "节点/一 号?a=b"
-	uriCh := make(chan string, 1)
+	const provider = "机场/主"
+	uriCh := make(chan string, 2)
 
 	client := newTestAPIClient(t, func(w http.ResponseWriter, r *http.Request) {
 		uriCh <- r.RequestURI
@@ -277,19 +346,28 @@ func TestProbeDelayEscapesName(t *testing.T) {
 		_, _ = w.Write([]byte(`{"delay":42}`))
 	})
 
-	delay, status, err := probeDelay(context.Background(), client, name)
+	delay, status, err := probeDelay(context.Background(), client, delayCandidate{Name: name})
 	if err != nil || status != delaySuccess || delay != 42 {
-		t.Fatalf("probeDelay = %d, %q, %v", delay, status, err)
+		t.Fatalf("probeDelay static = %d, %q, %v", delay, status, err)
 	}
-	requestURI := <-uriCh
 
 	escaped := url.PathEscape(name)
-	if !strings.Contains(requestURI, escaped) {
-		t.Errorf("request URI %q does not contain escaped name %q", requestURI, escaped)
-	}
+	requestURI := <-uriCh
 	if !strings.HasPrefix(requestURI, "/proxies/"+escaped+"/delay?") {
-		t.Errorf("unexpected request URI %q", requestURI)
+		t.Errorf("unexpected static request URI %q", requestURI)
 	}
+
+	delay, status, err = probeDelay(context.Background(), client, delayCandidate{Name: name, Provider: provider})
+	if err != nil || status != delaySuccess || delay != 42 {
+		t.Fatalf("probeDelay provider = %d, %q, %v", delay, status, err)
+	}
+
+	requestURI = <-uriCh
+	wantPrefix := "/providers/proxies/" + url.PathEscape(provider) + "/" + escaped + "/healthcheck?"
+	if !strings.HasPrefix(requestURI, wantPrefix) {
+		t.Errorf("unexpected provider request URI %q, want prefix %q", requestURI, wantPrefix)
+	}
+
 	query, err := url.ParseQuery(strings.SplitN(requestURI, "?", 2)[1])
 	if err != nil {
 		t.Fatalf("parse query: %v", err)
@@ -312,7 +390,7 @@ func TestProbeDelayWithoutSecretSendsNoAuth(t *testing.T) {
 		ExternalController: strings.TrimPrefix(server.URL, "http://"),
 	}, &logger{})
 
-	delay, status, err := probeDelay(context.Background(), client, "node")
+	delay, status, err := probeDelay(context.Background(), client, delayCandidate{Name: "node"})
 	if err != nil || status != delaySuccess || delay != 7 {
 		t.Fatalf("probeDelay = %d, %q, %v", delay, status, err)
 	}

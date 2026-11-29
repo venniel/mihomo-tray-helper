@@ -129,6 +129,14 @@ type clashProxyInfo struct {
 	All  []string `json:"all"`
 }
 
+// delayCandidate is one proxy to test. Provider proxies are not listed in
+// /proxies themselves, so they are identified by their provider and probed
+// through the provider endpoint.
+type delayCandidate struct {
+	Name     string
+	Provider string
+}
+
 // delayTester runs one round at a time. The round lives in its own goroutine
 // so neither the Win32 menu nor the supervisor command loop blocks on HTTP.
 type delayTester struct {
@@ -192,7 +200,7 @@ func (t *delayTester) run(ctx context.Context, api *coreAPIClient) {
 		t.mu.Unlock()
 	}()
 
-	nodes, err := queryDelayNodes(ctx, api)
+	candidates, err := queryDelayCandidates(ctx, api)
 	if ctx.Err() != nil {
 		return
 	}
@@ -202,19 +210,23 @@ func (t *delayTester) run(ctx context.Context, api *coreAPIClient) {
 		t.log("Delay test aborted: " + err.Error())
 		return
 	}
-	if len(nodes) == 0 {
+	if len(candidates) == 0 {
 		t.log("Delay test: no proxy nodes found.")
 		return
 	}
 
-	round := t.cache.beginRound(nodes)
-	t.log(fmt.Sprintf("Delay test started for %d node(s).", len(nodes)))
+	names := make([]string, len(candidates))
+	for i, candidate := range candidates {
+		names[i] = candidate.Name
+	}
+	round := t.cache.beginRound(names)
+	t.log(fmt.Sprintf("Delay test started for %d node(s).", len(candidates)))
 
 	sem := make(chan struct{}, delayTestConcurrency)
 	var wg sync.WaitGroup
-	for _, name := range nodes {
+	for _, candidate := range candidates {
 		wg.Add(1)
-		go func(name string) {
+		go func(candidate delayCandidate) {
 			defer wg.Done()
 
 			select {
@@ -225,17 +237,17 @@ func (t *delayTester) run(ctx context.Context, api *coreAPIClient) {
 			defer func() { <-sem }()
 
 			probeCtx, probeCancel := context.WithTimeout(ctx, delayTestTimeout)
-			delay, status, err := probeDelay(probeCtx, api, name)
+			delay, status, err := probeDelay(probeCtx, api, candidate)
 			probeCancel()
 
 			if ctx.Err() != nil {
 				return
 			}
 			if err != nil {
-				t.log(fmt.Sprintf("Delay %q: %s", name, err.Error()))
+				t.log(fmt.Sprintf("Delay %q: %s", candidate.Name, err.Error()))
 			}
-			t.cache.setResult(round, name, delay, status)
-		}(name)
+			t.cache.setResult(round, candidate.Name, delay, status)
+		}(candidate)
 	}
 	wg.Wait()
 
@@ -244,9 +256,10 @@ func (t *delayTester) run(ctx context.Context, api *coreAPIClient) {
 	}
 }
 
-// queryDelayNodes merges the members of every proxy group, drops nested
-// groups and special outbounds, and returns each real proxy once.
-func queryDelayNodes(ctx context.Context, api *coreAPIClient) ([]string, error) {
+// queryDelayCandidates merges the members of every proxy group, drops nested
+// groups and special outbounds, and returns each real proxy once. Members
+// missing from /proxies come from a proxy provider and carry its name.
+func queryDelayCandidates(ctx context.Context, api *coreAPIClient) ([]delayCandidate, error) {
 	if !api.isConfigured() {
 		return nil, errors.New("Clash API is not configured.")
 	}
@@ -278,30 +291,105 @@ func queryDelayNodes(ctx context.Context, api *coreAPIClient) ([]string, error) 
 	sort.Strings(groups)
 
 	seen := make(map[string]bool)
-	nodes := make([]string, 0, len(resp.Proxies))
+	var staticNames []string
+	var providerNames []string
 	for _, group := range groups {
 		for _, member := range resp.Proxies[group].All {
-			info, ok := resp.Proxies[member]
-			if !ok || seen[member] {
+			if seen[member] {
+				continue
+			}
+			seen[member] = true
+
+			info, known := resp.Proxies[member]
+			if !known {
+				providerNames = append(providerNames, member)
 				continue
 			}
 			kind := strings.ToLower(info.Type)
 			if clashGroupTypes[kind] || clashSpecialTypes[kind] {
 				continue
 			}
-			seen[member] = true
-			nodes = append(nodes, member)
+			staticNames = append(staticNames, member)
 		}
 	}
-	sort.Strings(nodes)
-	return nodes, nil
+
+	candidates := make([]delayCandidate, 0, len(staticNames)+len(providerNames))
+	for _, name := range staticNames {
+		candidates = append(candidates, delayCandidate{Name: name})
+	}
+
+	if len(providerNames) > 0 {
+		providerOf, err := queryProxyProviders(ctx, api)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range providerNames {
+			provider, ok := providerOf[name]
+			if !ok {
+				// Referenced by a group but not loaded from any provider.
+				continue
+			}
+			candidates = append(candidates, delayCandidate{Name: name, Provider: provider})
+		}
+	}
+
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Name < candidates[j].Name })
+	return candidates, nil
 }
 
-func probeDelay(ctx context.Context, api *coreAPIClient, name string) (int, delayStatus, error) {
+// queryProxyProviders maps every provider proxy name to its provider name.
+func queryProxyProviders(ctx context.Context, api *coreAPIClient) (map[string]string, error) {
+	status, payload, err := api.do(ctx, "GET", "/providers/proxies", "")
+	if err != nil {
+		return nil, err
+	}
+	if status/100 != 2 {
+		return nil, fmt.Errorf("GET /providers/proxies: HTTP %d", status)
+	}
+
+	var resp struct {
+		Providers map[string]struct {
+			Proxies []struct {
+				Name string `json:"name"`
+			} `json:"proxies"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(payload, &resp); err != nil {
+		return nil, fmt.Errorf("GET /providers/proxies: invalid response. %v", err)
+	}
+
+	names := make([]string, 0, len(resp.Providers))
+	for name := range resp.Providers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	providerOf := make(map[string]string)
+	for _, provider := range names {
+		for _, proxy := range resp.Providers[provider].Proxies {
+			if proxy.Name == "" {
+				continue
+			}
+			if _, exists := providerOf[proxy.Name]; !exists {
+				providerOf[proxy.Name] = provider
+			}
+		}
+	}
+	return providerOf, nil
+}
+
+func probeDelay(ctx context.Context, api *coreAPIClient, node delayCandidate) (int, delayStatus, error) {
 	query := url.Values{}
 	query.Set("url", delayTestURL)
 	query.Set("timeout", strconv.Itoa(int(delayTestTimeout/time.Millisecond)))
-	path := "/proxies/" + url.PathEscape(name) + "/delay?" + query.Encode()
+
+	var path string
+	if node.Provider != "" {
+		path = "/providers/proxies/" + url.PathEscape(node.Provider) + "/" +
+			url.PathEscape(node.Name) + "/healthcheck?" + query.Encode()
+	} else {
+		path = "/proxies/" + url.PathEscape(node.Name) + "/delay?" + query.Encode()
+	}
 
 	status, payload, err := api.do(ctx, "GET", path, "")
 	if err != nil {
