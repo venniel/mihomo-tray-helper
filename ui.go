@@ -30,6 +30,7 @@ const (
 	idMenuTun          = 6
 	idMenuSystemProxy  = 7
 	idMenuSettings     = 8
+	idMenuSpeedTest    = 9
 	idMenuModeBase     = 100
 	idMenuSelectorBase = 10000
 )

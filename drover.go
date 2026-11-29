@@ -47,6 +47,9 @@ type drover struct {
 	selectorQueryPending bool
 	selectorSerial       int
 
+	delayCache *delayCache
+	speedTest  *delayTester
+
 	mu                sync.Mutex
 	dispatch          func(func())
 	pendingOps        []func()
@@ -70,6 +73,8 @@ func newDrover(flags appFlags) (*drover, error) {
 	d.options = loadOptions(d.optionsFile)
 	d.configName = configFileStem(d.options.ConfigFile)
 	d.logger = newLogger(d.options.LogFile)
+	d.delayCache = newDelayCache()
+	d.speedTest = newDelayTester(d.delayCache, d.logger)
 
 	fail := func(err error) (*drover, error) {
 		d.logger.close()
@@ -175,6 +180,9 @@ func (d *drover) handleCoreEvent(ev coreEvent) {
 		case csRunning:
 			d.notifyEvent(droverEvent{Kind: dekRunning})
 		case csFailed:
+			// The core instance is gone, so its delay results are stale.
+			d.speedTest.cancelRound()
+			d.delayCache.reset()
 			d.notifyEvent(droverEvent{Kind: dekError, Msg: ev.Msg})
 		}
 
@@ -335,6 +343,24 @@ func (d *drover) selectorNow(name string) (string, bool) {
 	return value, ok
 }
 
+// startSpeedTest launches a background delay test round. It never blocks the
+// menu command handler and is a no-op while a round is already running.
+func (d *drover) startSpeedTest() bool {
+	if d.supervisor == nil || d.supervisor.currentState() != csRunning {
+		d.log("Delay test skipped: the core is not running.")
+		return false
+	}
+	return d.speedTest.start(d.supervisor.api)
+}
+
+func (d *drover) speedTestRunning() bool {
+	return d.speedTest.isRunning()
+}
+
+func (d *drover) delayLabelSuffix(name string) string {
+	return d.delayCache.labelSuffix(name)
+}
+
 func (d *drover) setClashMode(mode string) bool {
 	return d.supervisor.requestSetMode(mode)
 }
@@ -352,6 +378,11 @@ func (d *drover) startCore(useTun bool) {
 		useTun = false
 	}
 	d.isTunActive = useTun
+
+	// A new core instance has its own proxies and Clash API, so results
+	// from the previous instance must not survive into its menus.
+	d.speedTest.cancelRound()
+	d.delayCache.reset()
 
 	if useTun {
 		if removed := removeStaleWintunAdapters(); removed > 0 {
@@ -399,6 +430,7 @@ func (d *drover) stopForShutdown() {
 	d.shutdownRequested = true
 	d.mu.Unlock()
 
+	d.speedTest.cancelRound()
 	if d.supervisor != nil {
 		d.supervisor.stop()
 	}
