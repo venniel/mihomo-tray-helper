@@ -46,8 +46,8 @@ func (u *mainUI) buildMenu() (uintptr, bool) {
 	d := u.d
 
 	extras, _, _ := pCreatePopupMenu.Call()
-	appendMenu(extras, mfString, idMenuRestart, "重启")
 	appendMenu(extras, mfString, idMenuSettings, "设置")
+	appendMenu(extras, mfString, idMenuRestart, "重启")
 
 	autostartFlags := uintptr(mfString)
 	if u.autostartBusy || u.autostartState == asUnknown {
@@ -60,8 +60,8 @@ func (u *mainUI) buildMenu() (uintptr, bool) {
 	appendMenu(extras, mfString, idMenuHomepage, "项目主页")
 	appendSubMenu(menu, extras, "更多")
 
-	u.appendModeMenu(menu)
 	u.appendNodeMenu(menu)
+	u.appendModeMenu(menu)
 
 	if d.mihomoConfig.HasTun {
 		flags := uintptr(mfString)
